@@ -53,4 +53,14 @@ npm run build
 
 You can preview the production build with `npm run preview`.
 
-> To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.
+## Deploy
+
+The app runs on AWS with SST (Lambda, S3 and CloudFront). GitHub Actions deploys it.
+
+- Production: a push to `main` deploys the stage `production`. Run the "Remove" workflow by hand to delete it
+- Preview: add the label `preview` to a PR to deploy the stage `pr-<number>`. A bot comment shows the state and the URL in about 5 to 10 minutes. The preview is removed when the label is removed, when the PR is closed, or 2 hours after deploy
+- Claude: write `@claude` in an issue or a PR to make Claude work on it. Claude also reviews each PR
+
+Cost: you pay per use, so each stage is almost $0 per month at low traffic. One preview is about $0. A database will add cost when it is added.
+
+`adapter-sst.js` wraps `svelte-kit-sst` because it does not support SvelteKit 3 yet. The build fails if the adapter code changes. Then check the new version of `svelte-kit-sst`.

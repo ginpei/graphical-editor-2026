@@ -1,0 +1,166 @@
+name: Preview
+
+# Label "preview" on a PR -> deploy stage pr-<number>.
+# Remove the label or close the PR -> remove the stage.
+# State labels: preview:deploying, preview:ready, preview:failed.
+# Label changes made by GITHUB_TOKEN do not start workflows, so no loop.
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, synchronize, closed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to deploy
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  id-token: write
+  issues: write
+  pull-requests: write
+
+env:
+  GH_REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+  PR: ${{ github.event.pull_request.number || inputs.pr }}
+  STAGE: pr-${{ github.event.pull_request.number || inputs.pr }}
+
+jobs:
+  deploy:
+    if: |
+      github.event_name == 'workflow_dispatch' || (
+        github.event.pull_request.head.repo.full_name == github.repository && (
+          (github.event.action == 'labeled' && github.event.label.name == 'preview') ||
+          (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'preview'))
+        )
+      )
+    runs-on: ubuntu-latest
+    # Set on jobs, not on the workflow. Each PR event makes a run, and a new
+    # run in the group cancels the waiting one, so skipped runs must not join
+    concurrency:
+      group: preview-${{ github.event.pull_request.number || inputs.pr }}
+      cancel-in-progress: false
+    steps:
+      - name: Check PR
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ ]]
+          # The pull_request event is checked in "if", but workflow_dispatch is not
+          if [ "$(gh pr view "$PR" --json isCrossRepository --jq .isCrossRepository)" != "false" ]; then
+            echo "PRs from forks are skipped"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.pr && format('refs/pull/{0}/head', inputs.pr) || '' }}
+      # Mark first, so cleanup skips it and test failures are shown on the PR
+      - name: Mark as deploying
+        id: start
+        run: |
+          gh label create preview --force --color 0E8A16
+          gh label create preview:deploying --force --color FBCA04
+          gh label create preview:ready --force --color 0E8A16
+          gh label create preview:failed --force --color D93F0B
+          gh pr edit "$PR" --add-label preview,preview:deploying --remove-label preview:ready,preview:failed
+          at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "at=$at" >> "$GITHUB_OUTPUT"
+          # Read before the comment is overwritten. A stage may be left from an
+          # earlier run if it was deployed (or started) and not marked as no stage
+          prev=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- preview -->")) | .body')
+          if [[ "$prev" == *preview-deployed-at* && "$prev" != *preview-no-stage* ]]; then
+            echo "had_stage=true" >> "$GITHUB_OUTPUT"
+          fi
+          .github/preview-comment.sh "$PR" "<!-- preview-deployed-at: $at -->
+          Preview \`$STAGE\` is deploying. It takes about 5 to 10 minutes."
+      - uses: actions/setup-node@v7
+        with:
+          cache: npm
+          node-version: 26
+      - run: npm ci
+      - run: npm run check
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+      - id: deploy
+        run: npx sst deploy --stage "$STAGE"
+      - name: Mark as ready
+        env:
+          AT: ${{ steps.start.outputs.at }}
+        run: |
+          url=$(jq -r .url .sst/outputs.json)
+          # Add "preview" again, because cleanup may have cleared it while deploying
+          gh pr edit "$PR" --add-label preview,preview:ready --remove-label preview:deploying
+          .github/preview-comment.sh "$PR" "<!-- preview-deployed-at: $AT -->
+          Preview \`$STAGE\` is ready: $url
+
+          It is removed 2 hours after $AT."
+      - name: Mark as failed
+        # Also on cancel, or preview:deploying stays and cleanup skips it forever
+        if: (failure() || cancelled()) && steps.start.outcome == 'success'
+        env:
+          AT: ${{ steps.start.outputs.at }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DEPLOY: ${{ steps.deploy.outcome }}
+          HAD_STAGE: ${{ steps.start.outputs.had_stage }}
+        run: |
+          gh pr edit "$PR" --add-label preview,preview:failed --remove-label preview:deploying
+          # "skipped" means it failed before sst deploy, so this run made no stage
+          if [ "$DEPLOY" = "skipped" ] && [ "$HAD_STAGE" != "true" ]; then
+            .github/preview-comment.sh "$PR" "<!-- preview-deployed-at: $AT -->
+          <!-- preview-no-stage -->
+          Preview \`$STAGE\` failed before deploy (tests or install): $RUN_URL
+
+          No environment was created. The labels are cleared 2 hours after $AT."
+            exit 0
+          fi
+          .github/preview-comment.sh "$PR" "<!-- preview-deployed-at: $AT -->
+          Preview \`$STAGE\` failed: $RUN_URL
+
+          The environment is kept for checking. It is removed 2 hours after $AT."
+
+  remove:
+    if: |
+      github.event.pull_request.head.repo.full_name == github.repository && (
+        (github.event.action == 'unlabeled' && github.event.label.name == 'preview') ||
+        (github.event.action == 'closed' && contains(github.event.pull_request.labels.*.name, 'preview'))
+      )
+    runs-on: ubuntu-latest
+    concurrency:
+      group: preview-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      # The merge ref of a closed PR may be gone, so use the default branch
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Check PR number
+        run: '[[ "$PR" =~ ^[0-9]+$ ]]'
+      - name: Check if a stage exists
+        id: stage
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- preview -->")) | .body' \
+            | grep -q 'preview-no-stage'; then
+            echo "no_stage=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.stage.outputs.no_stage != 'true'
+        uses: actions/setup-node@v7
+        with:
+          cache: npm
+          node-version: 26
+      - if: steps.stage.outputs.no_stage != 'true'
+        run: npm ci
+      - if: steps.stage.outputs.no_stage != 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+      - if: steps.stage.outputs.no_stage != 'true'
+        run: npx sst remove --stage "$STAGE"
+      - name: Clear labels
+        run: |
+          gh pr edit "$PR" --remove-label preview,preview:deploying,preview:ready,preview:failed
+          .github/preview-comment.sh "$PR" "Preview \`$STAGE\` is removed."

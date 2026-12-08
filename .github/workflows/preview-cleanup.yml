@@ -1,0 +1,111 @@
+name: Preview Cleanup
+
+# Remove preview stages 2 hours after deploy started.
+# Also remove stages left on closed PRs (when the remove job failed).
+# A PR with the "preview" label is treated as having a stage.
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  issues: write
+  pull-requests: write
+
+env:
+  GH_REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      prs: ${{ steps.list.outputs.prs }}
+    steps:
+      - id: list
+        run: |
+          prs=$(gh pr list --label preview --state all --limit 100 --json number --jq '[.[].number]')
+          echo "prs=$prs" >> "$GITHUB_OUTPUT"
+
+  cleanup:
+    needs: list
+    if: needs.list.outputs.prs != '[]'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: preview-cleanup-${{ matrix.pr }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.list.outputs.prs) }}
+    # Do not join the preview-<PR> group of preview.yml. A new run in the
+    # group cancels the waiting one, so a waiting remove or redeploy is lost
+    env:
+      PR: ${{ matrix.pr }}
+      STAGE: pr-${{ matrix.pr }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check if expired
+        id: check
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ ]]
+          # Check again here, because labels may have changed after the list job
+          read -r state labels < <(gh pr view "$PR" --json state,labels --jq '[.state, ([.labels[].name] | join(","))] | @tsv')
+          if [[ ",$labels," != *",preview,"* ]]; then
+            echo "Label is gone, skip"
+            exit 0
+          fi
+          if [[ ",$labels," == *",preview:deploying,"* ]]; then
+            echo "Deploying now, skip"
+            exit 0
+          fi
+          if [ "$state" != "OPEN" ]; then
+            echo "reason=PR is closed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          at=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- preview -->")) | .body' \
+            | grep -o 'preview-deployed-at: [^ ]*' | sed -n 1p | cut -d' ' -f2)
+          if [ -z "$at" ]; then
+            echo "reason=deploy time is unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          age=$(( $(date +%s) - $(date -d "$at" +%s) ))
+          if [ "$age" -lt 7200 ]; then
+            echo "Deployed $age seconds ago, keep"
+            exit 0
+          fi
+          echo "reason=2 hours passed" >> "$GITHUB_OUTPUT"
+      - name: Check if a stage exists
+        id: stage
+        if: steps.check.outputs.reason
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- preview -->")) | .body' \
+            | grep -q 'preview-no-stage'; then
+            echo "no_stage=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.check.outputs.reason && steps.stage.outputs.no_stage != 'true'
+        uses: actions/setup-node@v7
+        with:
+          cache: npm
+          node-version: 26
+      - if: steps.check.outputs.reason && steps.stage.outputs.no_stage != 'true'
+        run: npm ci
+      - if: steps.check.outputs.reason && steps.stage.outputs.no_stage != 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+      - if: steps.check.outputs.reason && steps.stage.outputs.no_stage != 'true'
+        run: npx sst remove --stage "$STAGE"
+      - name: Clear labels
+        if: steps.check.outputs.reason
+        env:
+          REASON: ${{ steps.check.outputs.reason }}
+        run: |
+          gh pr edit "$PR" --remove-label preview,preview:deploying,preview:ready,preview:failed
+          .github/preview-comment.sh "$PR" "Preview \`$STAGE\` is removed ($REASON)."

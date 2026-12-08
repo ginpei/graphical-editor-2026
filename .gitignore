@@ -22,3 +22,12 @@ Thumbs.db
 # Vite
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
+
+# SST
+.sst
+
+# Local notes
+/,auto-deploy-setup.md
+
+# GitHub Actions
+!/.github/
