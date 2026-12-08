@@ -16,6 +16,9 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -28,4 +31,7 @@ jobs:
         with:
           aws-region: ${{ vars.AWS_REGION }}
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-      - run: npx sst deploy --stage production
+      - id: deploy
+        run: |
+          npx sst deploy --stage production
+          echo "url=$(jq -r .url .sst/outputs.json)" >> "$GITHUB_OUTPUT"
